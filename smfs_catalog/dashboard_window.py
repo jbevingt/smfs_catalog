@@ -43,7 +43,7 @@ from .navigator_bar import NavigatorBar
 from .roi_pipeline import (
     read_segment_select, write_segment_select,
 )
-from .qt_utils import fit_on_screen, signals_blocked
+from .qt_utils import fit_on_screen, report_handled, signals_blocked
 
 
 _SELECTION_QSS = style.TABLE_QSS
@@ -328,6 +328,9 @@ class DashboardWindow(QMainWindow):
         self._db_path = db_path
         self._scope = new_scope()
         self._children: list[QWidget] = []
+        self._facets_error: str | None = None
+        self._child_errors: dict = {}
+        self._freshness_error: str | None = None
 
         _db.clear_analysis_queue(db_path)
 
@@ -400,12 +403,12 @@ class DashboardWindow(QMainWindow):
             return
         try:
             self._worker.stop()
-        except Exception:
+        except Exception:  # noqa: BLE001  shutdown: a worker that will not stop must not block closing
             pass
         for win in list(self._children):
             try:
                 win.close()
-            except Exception:
+            except Exception:  # noqa: BLE001  shutdown: a child that will not close must not block closing
                 pass
         self._children = []
         super().closeEvent(event)
@@ -1163,8 +1166,13 @@ class DashboardWindow(QMainWindow):
                 date_to=scope.get("date_to"),
                 search=scope.get("search"),
             )
-        except Exception:
+        except Exception as exc:
+            def show(text):
+                self._facets_error = text
+                self._scope_count_lbl.setText(text)
+            report_handled(show, "Refresh filters", exc)
             return
+        self._facets_error = None
 
         for key, lst in self._lists.items():
             checked = set(scope.get(key) or [])
@@ -1203,12 +1211,23 @@ class DashboardWindow(QMainWindow):
         self._count_timer.start()
         self.scope_changed.emit(self._scope)
         self._prune_children()
+        errors = getattr(self, "_child_errors", None)
+        if errors is None:
+            errors = self._child_errors = {}
         for win in self._children:
             if hasattr(win, "apply_scope") and win.isVisible():
+                title = win.windowTitle()
                 try:
                     win.apply_scope(self._scope)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    report_handled(lambda t, w=win: errors.__setitem__(w, t),
+                                   f"Update {title}", exc)
+                else:
+                    errors.pop(win, None)
+        for win in [w for w in errors if w not in self._children]:
+            del errors[win]
+        if errors:
+            self._scope_count_lbl.setText(_join_messages(errors.values()))
 
     def _prune_children(self) -> None:
         """Drop child windows that have been closed or destroyed."""
@@ -1241,7 +1260,9 @@ class DashboardWindow(QMainWindow):
             self._db_count_lbl.setText(f"(query failed: {exc!r})")
             return
         total = len(rows)
-        self._scope_count_lbl.setText(f"{total:,} files match scope")
+        self._scope_count_lbl.setText(_join_messages(
+            [f"{total:,} files match scope", getattr(self, "_facets_error", None),
+             *(getattr(self, "_child_errors", None) or {}).values()]))
 
         self._db_model.set_rows(rows)
         self._db_count_lbl.setText(f"{total:,} files in scope")
@@ -1463,9 +1484,15 @@ class DashboardWindow(QMainWindow):
         try:
             from .curve_analysis import current_signature
             params_json, code_ver = current_signature(self._db_path)
-            return _db.queue_freshness(params_json, code_ver, self._db_path)
-        except Exception:
+            fresh = _db.queue_freshness(params_json, code_ver, self._db_path)
+        except Exception as exc:
+            def show(text):
+                self._freshness_error = text
+                self._worker_status_lbl.setText(text)
+            report_handled(show, "Queue freshness", exc)
             return {}
+        self._freshness_error = None
+        return fresh
 
     def _status_class(self, file_id: int, status: str | None) -> str:
         """The CLASS the Status column reports: what this row will cost."""
@@ -1604,7 +1631,9 @@ class DashboardWindow(QMainWindow):
         if self._loaded_count or self._cached_count:
             parts.append(f"loaded {self._loaded_count:,} · cached {self._cached_count:,}")
 
-        self._worker_status_lbl.setText("Worker: " + "  ·  ".join(parts) + extra)
+        text = "Worker: " + "  ·  ".join(parts) + extra
+        self._worker_status_lbl.setText("  ·  ".join(
+            filter(None, [text, getattr(self, "_freshness_error", None)])))
 
     def _acq_filter_line(self, queue_rows) -> str:
         """Warn when the ACQUISITION filter, not ours, is setting the bandwidth."""
@@ -2140,6 +2169,7 @@ class DashboardWindow(QMainWindow):
         self._prune_children()
         event_paths = None
         for win in self._children:
+            title = win.windowTitle()
             try:
                 if hasattr(win, "reload_paths"):
                     if event_paths is None:
@@ -2151,8 +2181,13 @@ class DashboardWindow(QMainWindow):
                     win.set_event_paths(event_paths)
                 elif hasattr(win, "refresh"):
                     win.refresh()
-            except Exception:
-                pass
+            except Exception as exc:
+                report_handled(self._scope_count_lbl.setText,
+                               f"Update {title}", exc)
+
+
+def _join_messages(messages) -> str:
+    return "  |  ".join(m for m in messages if m)
 
 
 def _fmt_cell(val, key: str = "") -> str:

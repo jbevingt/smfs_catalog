@@ -36,6 +36,7 @@ from . import style
 from .qt_utils import (
     _make_session_header,
     fit_on_screen,
+    report_handled,
     set_si_label,
     shrinkable,
     signals_blocked,
@@ -122,6 +123,7 @@ class DecompositionWindow(QWidget):
         # file's watched directory (see the profile section further down).
         self._experimentalist = experimentalist
         self._owner_synced = False   # force a profile load on the first curve
+        self._owner_error: str | None = None
         self._owner_dir_cache: dict[str, str | None] = {}
         self._worker       = worker
         self._nav          = None   # WorkerNavBar, built below in worker mode
@@ -863,8 +865,13 @@ class DecompositionWindow(QWidget):
         """
         try:
             owner = _db.active_param_owner(self._db_path)
-        except Exception:
+        except Exception as exc:
+            def show(text):
+                self._owner_error = text
+                self._context_label.setText(text)
+            report_handled(show, "Parameter owner lookup", exc)
             return
+        self._owner_error = None
         if self._owner_synced and owner == self._experimentalist:
             return
         self._owner_synced = True
@@ -976,8 +983,9 @@ class DecompositionWindow(QWidget):
         try:
             from .signal_processing import decompose_curve, _moving_variance, _ms_to_pts
             dc = decompose_curve(curve, cutoff_hz=float(self._cutoff_hz))
-        except Exception:
+        except Exception as exc:
             self._clear()
+            report_handled(self._context_label.setText, "Decomposition", exc)
             return
 
         n_appr        = len(dc.low_appr)
@@ -1034,8 +1042,9 @@ class DecompositionWindow(QWidget):
                 curve, live_params,
                 db_path=self._db_path, code_ver=cache_version(), file_id=file_id,
             )
-        except Exception:
+        except Exception as exc:
             result, stage1 = None, None
+            report_handled(self._context_label.setText, "Curve analysis", exc)
 
         # ── Contact detection — marker positions ───────────────────────────────
         if result is not None and not np.isnan(result.contact_z) and not np.isnan(result.snapoff_z):
@@ -1134,10 +1143,14 @@ class DecompositionWindow(QWidget):
         self._sync_profile_owner(path)
         try:
             curve = load_force_curve(path)
-        except Exception:
+        except Exception as exc:
             self._clear()
+            report_handled(self._context_label.setText, "Loading curve", exc)
             return
         self.update_curve(curve)
+        owner_error = getattr(self, "_owner_error", None)
+        if owner_error:
+            self._context_label.setText(owner_error)
 
     def _on_nav_curve_cleared(self) -> None:
         """The displayed curve left the queue — show nothing rather than it."""
